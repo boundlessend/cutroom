@@ -74,6 +74,10 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 
 ## Helpers
 
+Scribe sends one paid request per uncached take. After a timeout or error, check the job with the provider before considering another paid submission. Do not retry automatically.
+
+Automatic cache hits require the same source path, size, modification time and audio track. Keep distinct video stems within a batch. For conflicting or legacy transcripts, verify the existing file manually before editing. Use a separate edit directory for a new transcription and confirm any paid operation first.
+
 Run every helper through uv against the skill's own project: `uv run --frozen --project <skill dir> python <skill dir>/helpers/<script>.py`.
 uv builds the environment exactly from `uv.lock` (`--frozen`: the lock is never re-resolved or rewritten) on first use and again after a plugin update replaces the directory; nothing is installed globally.
 The system `python3` has none of the deps (numpy, requests), and `render.py` / `grade.py`

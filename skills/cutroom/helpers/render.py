@@ -35,7 +35,7 @@ from pathlib import Path
 
 from grade import auto_grade_for_clip, get_preset  # same directory
 from reframe import zoom_filters
-from transcribe import count_audio_tracks, transcript_path
+from transcribe import count_audio_tracks, read_transcript, transcript_path
 
 
 # -------- Subtitle style (bold-overlay, proven at 1920×1080 and 1080×1920) --
@@ -272,6 +272,20 @@ def probe_source_fps(video: Path) -> str | None:
     return avg or nominal
 
 
+def video_duration(path: Path) -> float:
+    """Prefer the picture duration, with container duration for formats like Matroska."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=duration:format=duration", "-of", "json", str(path)],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    info = json.loads(out.stdout)
+    duration = info["streams"][0].get("duration") or info.get("format", {}).get("duration")
+    if not duration:
+        raise ValueError(f"Cannot determine video duration for {path.name}")
+    return float(duration)
+
+
 def resolve_output_rate(edl: dict, edit_dir: Path, fps: str | None) -> str:
     """ONE output frame rate for the whole render.
 
@@ -422,6 +436,16 @@ def extract_segment(
     # ffmpeg still leaves a valid but short file, so only a finished segment gets it.
     try:
         ffmpeg(cmd)
+        # A successful -frames:v caps the output but cannot guarantee enough source frames.
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(tmp)],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        actual = probe.stdout.strip()
+        if actual != str(frames):
+            raise ValueError(f"{source.name} at {seg_start:.3f}s: expected {frames} frames, "
+                             f"got {actual or 'none'}. Check the range against the source duration.")
         tmp.replace(out_path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -453,7 +477,8 @@ def edge_fades(duration: float, fade_in: bool, fade_out: bool) -> str:
 
 
 # Bump when the extract command changes: it invalidates every cached segment.
-EXTRACT_VERSION = 5
+EXTRACT_VERSION = 6
+AUTO_GRADE_VERSION = 1  # Bump when the analysis or automatic correction changes.
 
 
 def segment_cache_key(
@@ -520,6 +545,7 @@ def extract_all_segments(
     if is_auto:
         print("  (auto-grade per segment: analyzing each range)")
     joins = seamless_joins(ranges, durations)
+    pre_filters: dict[Path, str] = {}
     starts: list[float] = []
     reused = 0
     for i, r in enumerate(ranges):
@@ -535,33 +561,34 @@ def extract_all_segments(
         next_joins = i + 1 < len(ranges) and joins[i + 1]
         audio_filter = edge_fades(duration, fade_in=not joins[i], fade_out=not next_joins)
 
-        if is_auto:
-            # measured on what the grade acts on: an HDR source after its tone mapping
-            seg_filter, _stats = auto_grade_for_clip(
-                src_path, start=start, duration=duration, verbose=False,
-                pre_filter=TONEMAP_CHAIN if is_hdr_source(src_path) else "",
-            )
-        else:
-            seg_filter = resolved
+        # The cached segment already contains the correction. Key it by the inputs
+        # to analysis so a hit never has to decode the source to rediscover the grade.
+        if is_auto and src_path not in pre_filters:
+            pre_filters[src_path] = TONEMAP_CHAIN if is_hdr_source(src_path) else ""
         # The zoom from the range's `frame` target, then its own `vf`, ride after the
         # canvas fit and grade, inside the same extract (Rule 2)
         if zooms and str(r.get("vf", "")).startswith("perspective="):
             sys.exit(f"range {i} has a `frame` target and a zoom baked into `vf` by the old "
                      "reframe.py: drop the `vf`, render.py now zooms from `frame` itself")
-        seg_filter = ",".join(f for f in (seg_filter, zooms[i] if zooms else "", r.get("vf", "")) if f)
-
-        key = segment_cache_key(src_path, start, frames, out_rate, seg_filter, quality, audio_track, canvas,
+        post_filter = ",".join(f for f in (zooms[i] if zooms else "", r.get("vf", "")) if f)
+        grade_key = [AUTO_GRADE_VERSION, pre_filters[src_path]] if is_auto else resolved
+        filters_key = json.dumps([grade_key, post_filter])
+        key = segment_cache_key(src_path, start, frames, out_rate, filters_key, quality, audio_track, canvas,
                                 audio_filter)
         out_path = clips_dir / f"seg_{src_name}_{start:09.3f}_{key}.mov"
         note = r.get("beat") or r.get("note") or ""
         cached = out_path.exists()
         print(f"  [{i:02d}] {src_name}  {start:7.2f}-{end:7.2f}  ({duration:5.2f}s)  "
               f"{'cached  ' if cached else ''}{note}")
-        if is_auto:
-            print(f"        grade: {seg_filter or '(none)'}")
         if cached:
             reused += 1
         else:
+            grade = resolved
+            if is_auto:
+                grade, _ = auto_grade_for_clip(src_path, start=start, duration=duration,
+                                               pre_filter=pre_filters[src_path])
+                print(f"        grade: {grade or '(none)'}")
+            seg_filter = ",".join(f for f in (grade, post_filter) if f)
             extract_segment(src_path, start, frames, seg_filter, out_path,
                             preview=preview, draft=draft, rate=out_rate, audio_track=audio_track,
                             canvas=canvas, audio_filter=audio_filter)
@@ -670,6 +697,7 @@ def build_master_srt(edl: dict, edit_dir: Path, out_path: Path, rate: str) -> No
     audio_track = int(edl.get("audio_track", 0))
     entries: list[tuple[float, float, str]] = []
     missing: set[str] = set()
+    transcripts: dict[tuple[Path, Path, int], dict] = {}
     seg_offset = 0.0
 
     for r in edl["ranges"]:
@@ -689,8 +717,10 @@ def build_master_srt(edl: dict, edit_dir: Path, out_path: Path, rate: str) -> No
             seg_offset += seg_duration
             continue
 
-        transcript = json.loads(tr_path.read_text())
-        words_in_seg = _words_in_range(transcript, seg_start, seg_end)
+        key = (tr_path, src_path, audio_track)
+        if key not in transcripts:
+            transcripts[key] = read_transcript(*key)
+        words_in_seg = _words_in_range(transcripts[key], seg_start, seg_end)
 
         for chunk in chunk_words(words_in_seg):
             local_start = max(seg_start, chunk[0].get("start", seg_start))
@@ -762,8 +792,8 @@ def loudness(video: Path) -> tuple[float, float]:
         capture_output=True, text=True,
     ).stderr
     summary = err[err.rfind("Summary"):]
-    i_match = re.search(r"I:\s+(-?[\d.]+)", summary)
-    peak_match = re.search(r"Peak:\s+(-?[\d.]+)", summary)
+    i_match = re.search(r"I:\s+(-?[\d.]+|-inf)", summary)
+    peak_match = re.search(r"Peak:\s+(-?[\d.]+|-inf)", summary)
     if i_match is None or peak_match is None:
         raise RuntimeError(f"ebur128 printed no summary for {video}: {err[-800:]}")
     return float(i_match[1]), float(peak_match[1])
@@ -824,6 +854,14 @@ def apply_loudnorm_two_pass(
         measurement = measure_loudness(input_path)
         if measurement is None:
             print("  loudnorm measurement failed — falling back to 1-pass")
+            apply_loudnorm_two_pass(input_path, output_path, preview=True)
+            return
+        if measurement["input_tp"] == "-inf":
+            print("  digital silence: skipping normalization")
+            encode_audio(input_path, output_path)
+            return
+        if measurement["input_i"] == "-inf":
+            # Very short non-silent clips can be below the integrated loudness gate.
             apply_loudnorm_two_pass(input_path, output_path, preview=True)
             return
         print(f"    measured: I={measurement['input_i']} LUFS  "
@@ -985,6 +1023,24 @@ def build_final_composite(
 # -------- Main ---------------------------------------------------------------
 
 
+def check_output_paths(edit_dir: Path, inputs: list[Path], outputs: list[Path]) -> None:
+    """Reserve the segment directories, including temporary files and aliases."""
+    cache_dirs = {str((edit_dir / name).resolve()).casefold()
+                  for name in ("clips_graded", "clips_draft", "clips_preview")}
+    protected = {p.resolve() for p in inputs}
+    for path in outputs:
+        target = path.resolve()
+        # A second link could be a cached segment. Never truncate a shared inode.
+        linked = target.exists() and (
+            target.stat().st_nlink > 1 or any(p.exists() and target.samefile(p) for p in protected)
+        )
+        in_cache = any(str(p).casefold() in cache_dirs for p in (target, *target.parents))
+        if linked or target in protected or in_cache:
+            sys.exit(f"Render would overwrite an input, intermediate, cached or linked file: {path.name}. "
+                     "Choose a different output path.")
+        protected.add(target)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Render a video from an EDL")
     ap.add_argument("edl", type=Path, help="Path to edl.json")
@@ -1040,17 +1096,14 @@ def main() -> None:
     edit_dir = edl_path.parent
     out_path = args.output.resolve()
 
-    rate = resolve_output_rate(edl, edit_dir, args.fps)
-    first_source = resolve_path(edl["sources"][edl["ranges"][0]["source"]], edit_dir)
-    canvas = canvas_size(display_size(first_source), args.size, args.draft)
-
     # Every file the EDL names is checked before minutes of extraction, not after.
+    base_path = out_path.with_suffix(".base.mov")
+    outputs = [out_path, base_path, base_path.with_suffix(".concat.txt")]
     subs_path: Path | None = None
     if not args.no_subtitles:
         if args.build_subtitles:
-            srt_path = out_path.with_suffix(".srt")
-            build_master_srt(edl, edit_dir, srt_path, rate)
-            subs_path = srt_path
+            subs_path = out_path.with_suffix(".srt")
+            outputs.append(subs_path)
         elif edl.get("subtitles"):
             subs_path = resolve_edl_file(edl["subtitles"], edit_dir, "subtitles")
             # the subtitles filter fails on a file without cues, with no word of why
@@ -1062,6 +1115,28 @@ def main() -> None:
         for ov in edl.get("overlays") or []
     ]
 
+    sources = [resolve_path(path, edit_dir) for path in edl["sources"].values()]
+    inputs = [edl_path, *sources, *(Path(ov["file"]) for ov in overlays)]
+    inputs.extend(transcript_path(edit_dir, src, int(edl.get("audio_track", 0))) for src in sources)
+    if ass_path:
+        inputs.append(ass_path)
+    if edl.get("subtitles"):
+        # Even a skipped or regenerated subtitle must not overwrite the original.
+        inputs.append(resolve_path(edl["subtitles"], edit_dir))
+        if not inputs[-1].exists():
+            inputs.append(Path(edl["subtitles"]))
+    composite_path = base_path
+    if overlays or ass_path or subs_path:
+        composite_path = out_path.with_suffix(".composite.mov")
+        outputs.append(composite_path)
+    check_output_paths(edit_dir, inputs, outputs)
+    rate = resolve_output_rate(edl, edit_dir, args.fps)
+    first_source = resolve_path(edl["sources"][edl["ranges"][0]["source"]], edit_dir)
+    canvas = canvas_size(display_size(first_source), args.size, args.draft)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.build_subtitles and subs_path:
+        build_master_srt(edl, edit_dir, subs_path, rate)
+
     # 1. Extract per-segment (auto-grade per range if EDL grade is "auto")
     segment_paths = extract_all_segments(
         edl, edit_dir, preview=args.preview, draft=args.draft, fps=args.fps, canvas=canvas
@@ -1069,12 +1144,10 @@ def main() -> None:
 
     # 2. Concat → base. Intermediates are named after the output, so renders of
     # several EDLs from one edit dir (parts, a teaser) can run at the same time.
-    base_path = out_path.with_suffix(".base.mov")
     concat_segments(segment_paths, base_path)
 
     # 3. Composite (overlays + ASS titles + subtitles LAST), audio still PCM
-    if overlays or ass_path or subs_path:
-        composite_path = out_path.with_suffix(".composite.mov")
+    if composite_path != base_path:
         # it re-encodes the whole cut, so a draft gets a draft's encode
         if args.draft:
             quality = ("ultrafast", "28")
@@ -1083,8 +1156,6 @@ def main() -> None:
         else:
             quality = ("fast", "18")
         build_final_composite(base_path, overlays, ass_path, subs_path, composite_path, edit_dir, canvas, quality)
-    else:
-        composite_path = base_path
 
     # 4. The one AAC encode of the audio
     if args.no_loudnorm:

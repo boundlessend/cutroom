@@ -4,7 +4,7 @@ Extracts mono 16kHz audio via ffmpeg, uploads to Scribe with verbatim +
 diarize + audio events + word-level timestamps, writes the full response
 to <edit_dir>/transcripts/<video_stem>.json.
 
-Cached: if the output file already exists, the upload is skipped.
+Only reuse transcripts with a matching source fingerprint.
 
 Usage:
     python helpers/transcribe.py <video_path>
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import hashlib
 import json
 import math
 import os
@@ -31,8 +32,6 @@ import requests
 
 
 SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text"
-SCRIBE_ATTEMPTS = 3
-RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 
 
 def load_api_key() -> str:
@@ -108,32 +107,24 @@ def call_scribe(
     if num_speakers:
         data["num_speakers"] = str(num_speakers)
 
-    # A dropped connection or a 5xx on a long upload is worth another try; a 4xx is not.
-    last_error: Exception = RuntimeError("Scribe was not called")
-    for attempt in range(1, SCRIBE_ATTEMPTS + 1):
-        try:
-            with open(audio_path, "rb") as f:
-                resp = requests.post(
-                    SCRIBE_URL,
-                    headers={"xi-api-key": api_key},
-                    files={"file": (audio_path.name, f, "audio/wav")},
-                    data=data,
-                    timeout=1800,
-                )
-        except (requests.ConnectionError, requests.Timeout) as exc:
-            last_error = RuntimeError(f"Scribe request for {audio_path.name} failed: {exc}")
-        else:
-            if resp.status_code == 200:
-                return resp.json()
-            last_error = RuntimeError(f"Scribe returned {resp.status_code} for {audio_path.name}: {resp.text[:500]}")
-            if resp.status_code not in RETRY_STATUS:
-                raise last_error
-        if attempt < SCRIBE_ATTEMPTS:
-            wait = 10 * attempt
-            print(f"  warning: {last_error}; retry {attempt}/{SCRIBE_ATTEMPTS - 1} in {wait}s",
-                  file=sys.stderr, flush=True)
-            time.sleep(wait)
-    raise last_error
+    # A timed-out POST may already be billable. Redirects can replay it too.
+    try:
+        with audio_path.open("rb") as audio:
+            response = requests.post(
+                SCRIBE_URL, headers={"xi-api-key": api_key},
+                files={"file": (audio_path.name, audio, "audio/wav")},
+                data=data, timeout=1800, allow_redirects=False,
+            )
+        if response.status_code != 200:
+            raise RuntimeError(f"Scribe HTTP {response.status_code}. Check the job before resubmitting.")
+        payload = response.json()
+    except requests.RequestException as error:
+        raise RuntimeError(
+            f"Scribe {type(error).__name__}. Outcome unknown. Check the job before resubmitting."
+        ) from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("words"), list):
+        raise RuntimeError("Invalid Scribe response. Check the job before resubmitting.")
+    return payload
 
 
 def transcript_path(edit_dir: Path, video: Path, audio_track: int = 0) -> Path:
@@ -148,6 +139,41 @@ def transcript_path(edit_dir: Path, video: Path, audio_track: int = 0) -> Path:
     return edit_dir / "transcripts" / f"{video.stem}{suffix}.json"
 
 
+def source_fingerprint(video: Path, audio_track: int) -> str:
+    stat = video.stat()
+    identity = [str(video.resolve()), stat.st_size, stat.st_mtime_ns, audio_track]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def read_transcript(path: Path, video: Path, audio_track: int = 0, *, require_source: bool = False) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError(f"Invalid transcript: {path.name}. Check the file before continuing.") from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("words"), list):
+        raise ValueError(f"Missing transcript words: {path.name}")
+    if "_cutroom_source" not in payload and not require_source:
+        print(f"Warning: {path.name} has no source metadata. Verify the transcript manually.", file=sys.stderr)
+    elif payload.get("_cutroom_source") != source_fingerprint(video, audio_track):
+        raise ValueError(f"Unverified or mismatched transcript: {path.name}. Keep it and use a separate edit directory.")
+    return payload
+
+
+def cached_transcript(path: Path, video: Path, audio_track: int) -> bool:
+    if not path.exists():
+        return False
+    read_transcript(path, video, audio_track, require_source=True)
+    return True
+
+
+def save_transcript(path: Path, payload: dict, fingerprint: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps({**payload, "_cutroom_source": fingerprint}, ensure_ascii=False, indent=2)
+    # Exclusive creation also works on media drives without hard links.
+    with path.open("x", encoding="utf-8") as output:
+        output.write(data)
+
+
 def transcribe_one(
     video: Path,
     edit_dir: Path,
@@ -159,13 +185,13 @@ def transcribe_one(
 ) -> Path:
     """Transcribe a single video. Returns path to transcript JSON.
 
-    Cached: returns existing path immediately if the transcript already exists.
+    Reuse a verified transcript without uploading audio.
     """
     transcripts_dir = edit_dir / "transcripts"
     transcripts_dir.mkdir(parents=True, exist_ok=True)
     out_path = transcript_path(edit_dir, video, audio_track)
 
-    if out_path.exists():
+    if cached_transcript(out_path, video, audio_track):
         if verbose:
             print(f"cached: {out_path.name}")
         return out_path
@@ -173,6 +199,7 @@ def transcribe_one(
     if verbose:
         print(f"  extracting audio from {video.name}", flush=True)
 
+    fingerprint = source_fingerprint(video, audio_track)
     n_tracks = count_audio_tracks(video)
     if n_tracks > 1 and verbose:
         print(f"  note: {video.name} has {n_tracks} audio tracks, using track "
@@ -195,12 +222,14 @@ def transcribe_one(
                    if n_tracks > 1 else "Check the source audio.")
             )
 
-        size_mb = audio.stat().st_size / (1024 * 1024)
+        if source_fingerprint(video, audio_track) != fingerprint:
+            raise RuntimeError("Source changed during audio extraction. Upload cancelled.")
         if verbose:
+            size_mb = audio.stat().st_size / (1024 * 1024)
             print(f"  uploading {video.stem}.wav ({size_mb:.1f} MB)", flush=True)
         payload = call_scribe(audio, api_key, language, num_speakers)
 
-    out_path.write_text(json.dumps(payload, indent=2))
+    save_transcript(out_path, payload, fingerprint)
     dt = time.time() - t0
 
     if verbose:

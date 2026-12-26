@@ -110,20 +110,17 @@ def _sample_frame_stats(
             "-ss", f"{start:.3f}",
             "-i", str(video),
             "-t", f"{duration:.3f}",
-            "-vf", ",".join(f for f in (pre_filter, f"fps={fps:.2f},signalstats,metadata=print:file={metadata_path}") if f),
+            "-vf", ",".join(f for f in (pre_filter, f"fps={fps:.2f}", "format=yuv420p",
+                                        f"signalstats,metadata=print:file={metadata_path}") if f),
             "-f", "null", "-",
         ]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        # Parse signalstats metadata. Signalstats reports values in the NATIVE
-        # bit depth of the decoded frame (8-bit → 0-255, 10-bit → 0-1023). We
-        # read YBITDEPTH and normalize by (2^depth - 1) so downstream math is
-        # in 0..1 regardless of source bit depth.
+        # YBITDEPTH depends on the sample content, even within a single clip.
         y_avgs: list[float] = []
         y_mins: list[float] = []
         y_maxs: list[float] = []
         sat_avgs: list[float] = []
-        bit_depth: int = 8
 
         def _parse_value(line: str) -> float | None:
             try:
@@ -134,11 +131,7 @@ def _sample_frame_stats(
         with open(metadata_path) as f:
             for line in f:
                 line = line.strip()
-                if "lavfi.signalstats.YBITDEPTH" in line:
-                    v = _parse_value(line)
-                    if v is not None:
-                        bit_depth = int(v)
-                elif "lavfi.signalstats.YAVG" in line:
+                if "lavfi.signalstats.YAVG" in line:
                     v = _parse_value(line)
                     if v is not None:
                         y_avgs.append(v)
@@ -159,8 +152,7 @@ def _sample_frame_stats(
             # Analysis failed — return neutral defaults (no correction)
             return {"y_mean": 0.5, "y_std": 0.18, "sat_mean": 0.25}
 
-        # Normalize by native bit-depth max value
-        max_val = (2 ** bit_depth) - 1
+        max_val = 255  # signalstats receives 8-bit yuv420p
 
         y_mean = (sum(y_avgs) / len(y_avgs)) / max_val
         y_range = (

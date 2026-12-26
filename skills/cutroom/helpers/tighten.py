@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import tempfile
 import wave
@@ -36,8 +37,8 @@ from pathlib import Path
 
 import numpy as np
 
-from render import probe_source_fps
-from transcribe import extract_audio, transcript_path
+from render import probe_source_fps, video_duration
+from transcribe import extract_audio, read_transcript, transcript_path
 
 
 @dataclass(frozen=True)
@@ -73,8 +74,8 @@ LOUD_BELOW_SPEECH_DB = 15.0
 LOUD_MIN_S = 0.3
 
 
-def load_words(path: Path) -> list[Word]:
-    raw = json.loads(path.read_text())["words"]
+def load_words(path: Path, video: Path, audio_track: int) -> list[Word]:
+    raw = read_transcript(path, video, audio_track)["words"]
     return [Word(w["text"], w["start"], w["end"]) for w in raw if w.get("type", "word") == "word"]
 
 
@@ -86,7 +87,7 @@ def text_of(words: list[Word], s: float, e: float) -> str:
     return " ".join(w.text for w in words_in(words, s, e))
 
 
-def speech_ranges(words: list[Word], t: Tightening) -> list[Range]:
+def speech_ranges(words: list[Word], t: Tightening, duration: float) -> list[Range]:
     groups: list[list[Word]] = [[words[0]]]
     for prev, nxt in zip(words, words[1:]):
         if nxt.start - prev.end >= t.gap:
@@ -94,12 +95,17 @@ def speech_ranges(words: list[Word], t: Tightening) -> list[Range]:
         else:
             groups[-1].append(nxt)
     return [
-        Range(max(0.0, g[0].start - t.pad_before), g[-1].end + t.pad_after, " ".join(w.text for w in g))
+        Range(max(0.0, g[0].start - t.pad_before), min(duration, g[-1].end + t.pad_after),
+              " ".join(w.text for w in g))
         for g in groups
     ]
 
 
 def subtract(ranges: list[Range], removals: list[tuple[float, float]], words: list[Word]) -> list[Range]:
+    for span in removals:
+        for edge in span:
+            if any(w.start < edge < w.end for w in words):
+                raise ValueError(f"--remove boundary {edge:g}s is inside a word. Choose a word edge or a pause.")
     out: list[Range] = []
     for r in ranges:
         pieces = [(r.start, r.end)]
@@ -208,7 +214,7 @@ def loud_gaps(video: Path, audio_track: int, cuts: list[tuple[float, float, str,
     return flagged
 
 
-def build_edl(video: Path, ranges: list[Range], t: Tightening) -> dict:
+def build_edl(video: Path, ranges: list[Range], t: Tightening, audio_track: int = 0) -> dict:
     edl_ranges: list[dict] = []
     for r in ranges:
         entry: dict = {"source": video.stem, "start": round(r.start, 3), "end": round(r.end, 3), "quote": r.text[:120]}
@@ -218,6 +224,7 @@ def build_edl(video: Path, ranges: list[Range], t: Tightening) -> dict:
     return {
         "version": 1,
         "sources": {video.stem: str(video)},
+        "audio_track": audio_track,
         "ranges": edl_ranges,
         "total_duration_s": round(sum(r.end - r.start for r in ranges), 2),
     }
@@ -228,7 +235,7 @@ def parse_span(text: str) -> tuple[float, float]:
     if not sep:
         raise argparse.ArgumentTypeError(f"expected START-END in seconds, got {text!r}")
     start, end = float(a), float(b)
-    if end <= start:
+    if not math.isfinite(start) or not math.isfinite(end) or end <= start:
         raise argparse.ArgumentTypeError(f"end must be after start in {text!r}")
     return start, end
 
@@ -247,8 +254,10 @@ def main() -> None:
     ap.add_argument("--split-every", type=float, default=4.5, help="Minimum spacing of those splits (default 4.5)")
     ap.add_argument("--remove", type=parse_span, action="append", default=[], help="Source span START-END to drop")
     ap.add_argument("--topic", type=float, action="append", default=[], help="Source time where a new subject starts")
-    ap.add_argument("--audio-track", type=int, default=0, help="Audio track for the loud-gap audit (default 0)")
+    ap.add_argument("--audio-track", type=int, default=0, help="Audio track for transcript, audit and render (default 0)")
     args = ap.parse_args()
+    if args.audio_track < 0:
+        ap.error("--audio-track must be non-negative")
     if args.gap <= args.pad_before + args.pad_after:
         ap.error(f"--gap {args.gap:g} must exceed --pad-before + --pad-after ({args.pad_before + args.pad_after:g}): "
                  "a shorter pause keeps more padding than it has, and its two ranges overlap and repeat the sound")
@@ -262,15 +271,21 @@ def main() -> None:
 
     t = Tightening(args.gap, args.pad_before, args.pad_after, args.min_range, args.split_long,
                    args.split_every, sorted(args.remove), sorted(args.topic))
-    words = load_words(transcript)
+    words = load_words(transcript, video, args.audio_track)
     if not words:
         sys.exit(f"no words in {transcript}: nothing to tighten")
     rate = probe_source_fps(video)
     if rate is None:
         sys.exit(f"no frame rate in {video}")
-    ranges = split_long(merge_short(subtract(speech_ranges(words, t), t.removals, words), words, t), words, t,
-                        Fraction(rate))
-    edl = build_edl(video, ranges, t)
+    speech = speech_ranges(words, t, video_duration(video))
+    try:
+        kept = subtract(speech, t.removals, words)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if not kept:
+        ap.error("No speech left after cuts. Check --remove and the transcript timing.")
+    ranges = split_long(merge_short(kept, words, t), words, t, Fraction(rate))
+    edl = build_edl(video, ranges, t, args.audio_track)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(edl, ensure_ascii=False, indent=2))
 

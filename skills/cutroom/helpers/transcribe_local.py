@@ -32,7 +32,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from transcribe import count_audio_tracks, extract_audio, peak_dbfs, transcript_path
+from transcribe import (
+    cached_transcript, count_audio_tracks, extract_audio, peak_dbfs, save_transcript,
+    source_fingerprint, transcript_path,
+)
 from transcribe_batch import find_videos
 
 
@@ -87,10 +90,11 @@ def to_scribe_words(result: dict) -> list[dict]:
 
 def transcribe_local_one(video: Path, edit_dir: Path, language: str, audio_track: int) -> Path:
     out_path = transcript_path(edit_dir, video, audio_track)
-    if out_path.exists():
+    if cached_transcript(out_path, video, audio_track):
         print(f"cached: {out_path.name}")
         return out_path
 
+    fingerprint = source_fingerprint(video, audio_track)
     n_tracks = count_audio_tracks(video)
     if n_tracks > 1:
         print(f"  note: {video.name} has {n_tracks} audio tracks, using track "
@@ -112,8 +116,7 @@ def transcribe_local_one(video: Path, edit_dir: Path, language: str, audio_track
 
     words = to_scribe_words(result)
     payload = {"language_code": language, "text": result["text"], "words": words, "model": MODEL}
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+    save_transcript(out_path, payload, fingerprint)
     print(f"  saved: {out_path.name} ({len(words)} words) in {time.time() - t0:.1f}s")
     return out_path
 

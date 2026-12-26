@@ -3,7 +3,7 @@
 Walks <videos_dir> for common video extensions, runs ElevenLabs Scribe on
 each, writes transcripts to <videos_dir>/edit/transcripts/<name>.json.
 
-Cached per-file: any source that already has a transcript is skipped.
+Only verified cache hits are skipped. Conflicts stop the entire batch before upload.
 
 Usage:
     python helpers/transcribe_batch.py <videos_dir>
@@ -17,10 +17,11 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from transcribe import load_api_key, transcribe_one, transcript_path
+from transcribe import cached_transcript, load_api_key, transcribe_one, transcript_path
 
 
 VIDEO_EXTS = {".mp4", ".MP4", ".mov", ".MOV", ".mkv", ".MKV", ".avi", ".AVI", ".m4v"}
@@ -31,6 +32,9 @@ def find_videos(videos_dir: Path) -> list[Path]:
         p for p in videos_dir.iterdir()
         if p.is_file() and p.suffix in VIDEO_EXTS
     )
+    stems = {unicodedata.normalize("NFC", video.stem).casefold() for video in videos}
+    if len(stems) != len(videos):
+        raise ValueError("Transcript filename collision. Use distinct video names or separate directories.")
     return videos
 
 
@@ -75,11 +79,10 @@ def main() -> None:
     if not videos:
         sys.exit(f"no videos found in {videos_dir}")
 
-    already_cached = [v for v in videos
-                      if transcript_path(edit_dir, v, args.audio_track).exists()]
-    pending = [v for v in videos if v not in already_cached]
+    pending = [v for v in videos
+               if not cached_transcript(transcript_path(edit_dir, v, args.audio_track), v, args.audio_track)]
 
-    print(f"found {len(videos)} videos ({len(already_cached)} cached, {len(pending)} to transcribe)")
+    print(f"found {len(videos)} videos ({len(videos) - len(pending)} cached, {len(pending)} to transcribe)")
     if not pending:
         print("nothing to do")
         return

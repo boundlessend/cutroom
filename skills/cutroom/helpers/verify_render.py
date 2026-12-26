@@ -34,22 +34,12 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from render import loudness, output_offsets, probe_source_fps, resolve_path, segment_duration
-from transcribe import extract_audio, transcript_path
+from render import loudness, output_offsets, probe_source_fps, resolve_path, segment_duration, video_duration
+from transcribe import extract_audio, read_transcript, transcript_path
 from transcribe_local import run_whisper
 
 NEAR_CUT_S = 0.4
 DARK_EDGE_LUMA = 12
-
-
-def video_duration(path: Path) -> float:
-    """The video stream's duration: the container's is the longer of video and audio."""
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-        capture_output=True, text=True, check=True,
-    )
-    return float(out.stdout)
 
 
 def decoded_audio_duration(path: Path) -> float:
@@ -66,7 +56,7 @@ def decoded_audio_duration(path: Path) -> float:
 
 def grab(video: Path, t: float, dest: Path, width: int) -> Image.Image:
     subprocess.run(
-        ["ffmpeg", "-y", "-ss", f"{max(0.0, t):.3f}", "-i", str(video), "-frames:v", "1",
+        ["ffmpeg", "-y", "-ss", f"{max(0.0, t):.6f}", "-i", str(video), "-frames:v", "1",
          "-vf", f"scale={width}:-2", str(dest)],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -80,9 +70,11 @@ def seams_and_edges(video: Path, cuts: list[float], fps: float, sheet_path: Path
     dark: list[int] = []
     with tempfile.TemporaryDirectory() as tmp:
         for i, c in enumerate(cuts):
-            before = grab(video, c - 2 / fps, Path(tmp) / f"a{i}.png", 120)
+            # Seek just before the target PTS so rounding never skips it at fractional rates.
+            k = round(c * fps)
+            before = grab(video, (k - 1 - 0.25) / fps, Path(tmp) / f"a{i}.png", 120)
             # one decode of the incoming frame: the edge check needs it at 360 px, the sheet at 120
-            incoming = grab(video, c + 1 / fps, Path(tmp) / f"b{i}.png", 360)
+            incoming = grab(video, (k - 0.25) / fps, Path(tmp) / f"b{i}.png", 360)
             after = incoming.resize(before.size, Image.LANCZOS)
             luma = np.asarray(incoming.convert("L"), dtype=np.float32)
             if min(luma[:2].mean(), luma[-2:].mean(), luma[:, :2].mean(), luma[:, -2:].mean()) < DARK_EDGE_LUMA:
@@ -113,10 +105,12 @@ def expected_words(edl: dict, edit_dir: Path, rate: str) -> list[str]:
     for r in edl["ranges"]:
         src = r["source"]
         if src not in cache:
-            path = transcript_path(edit_dir, resolve_path(edl["sources"][src], edit_dir), int(edl.get("audio_track", 0)))
+            source = resolve_path(edl["sources"][src], edit_dir)
+            track = int(edl.get("audio_track", 0))
+            path = transcript_path(edit_dir, source, track)
             if not path.exists():
                 sys.exit(f"transcript not found: {path}")
-            cache[src] = json.loads(path.read_text())["words"]
+            cache[src] = read_transcript(path, source, track)["words"]
         start = float(r["start"])
         end = start + segment_duration(start, float(r["end"]), rate)
         words += [w["text"] for w in cache[src]
@@ -134,6 +128,9 @@ def word_diff(video: Path, language: str, expected: list[str], cuts: list[float]
     got = [(norm(x), t) for x, t in heard if norm(x)]
     sm = difflib.SequenceMatcher(a=exp, b=[g for g, _ in got], autojunk=False)
     report = [f"words: expected {len(exp)}, heard {len(got)}, match {sm.ratio():.3f}"]
+    if exp and not got:
+        report.append(f"  CHECK: all {len(exp)} expected words are missing")
+        return report
     for op, a1, a2, b1, b2 in sm.get_opcodes():
         if op == "equal":
             continue

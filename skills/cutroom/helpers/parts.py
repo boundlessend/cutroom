@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 from render import output_offsets, parse_fps, resolve_edl_file, resolve_output_rate, resolve_path, segment_duration
-from transcribe import transcript_path
+from transcribe import read_transcript, transcript_path
 
 INNER_GAP_S = 0.3
 WINDOW_MARGIN_S = 0.15
@@ -38,27 +40,33 @@ def edl_duration(edl: dict, rate: str) -> float:
     return output_offsets(edl, rate)[-1] + segment_duration(float(last["start"]), float(last["end"]), rate)
 
 
-def candidates(edl: dict, edit_dir: Path, rate: str) -> list[tuple[float, int, float]]:
-    """Where a part may start: (full-cut output time, range index, source time)."""
+def candidates(edl: dict, edit_dir: Path, rate: str) -> list[tuple[float, float, int, float]]:
+    """Each cut or gap as (first and last output times, range index, first source time)."""
+    fps = Fraction(rate)
     audio_track = int(edl.get("audio_track", 0))
     words_by_source: dict[str, list[dict]] = {}
     for name, path in edl["sources"].items():
-        tr = transcript_path(edit_dir, resolve_path(path, edit_dir), audio_track)
+        video = resolve_path(path, edit_dir)
+        tr = transcript_path(edit_dir, video, audio_track)
         words_by_source[name] = (
-            [w for w in json.loads(tr.read_text())["words"] if w.get("type", "word") == "word"]
+            [w for w in read_transcript(tr, video, audio_track)["words"] if w.get("type", "word") == "word"]
             if tr.exists() else []
         )
-    out: list[tuple[float, int, float]] = []
+    out: list[tuple[float, float, int, float]] = []
     for i, (r, offset) in enumerate(zip(edl["ranges"], output_offsets(edl, rate))):
         start = float(r["start"])
         end = start + segment_duration(start, float(r["end"]), rate)
         if i > 0:
-            out.append((offset, i, start))
+            out.append((offset, offset, i, start))
         inner = [w for w in words_by_source[r["source"]] if start <= w["start"] and w["end"] <= end]
         for p, n in zip(inner, inner[1:]):
             if n["start"] - p["end"] >= INNER_GAP_S:
-                mid = (p["end"] + n["start"]) / 2
-                out.append((offset + mid - start, i, mid))
+                # Keep the whole free interval without materializing every frame of a long pause.
+                first = max(1, math.ceil((p["end"] - start) * fps - 1e-9))
+                last = min(round((end - start) * fps) - 1, math.floor((n["start"] - start) * fps + 1e-9))
+                if first <= last:
+                    delta = float(first / fps)
+                    out.append((offset + delta, offset + float(last / fps), i, start + delta))
     return sorted(out)
 
 
@@ -67,22 +75,30 @@ def ass_events(text: str) -> list[tuple[float, float]]:
             for m in re.finditer(r"^Dialogue:\s*[^,]*,([^,]+),([^,]+),", text, re.M)]
 
 
-def boundaries(cands: list[tuple[float, int, float]], total: float, windows: list[tuple[float, float]],
-               max_s: float, min_s: float) -> list[tuple[float, int, float]]:
+def boundaries(cands: list[tuple[float, float, int, float]], total: float, windows: list[tuple[float, float]],
+               max_s: float, min_s: float, rate: str) -> list[tuple[float, int, float]]:
     """Greedy: the latest free point at most max_s after the part's start."""
     chosen: list[tuple[float, int, float]] = []
+    fps = Fraction(rate)
+    blocked = sorted(((a - WINDOW_MARGIN_S, b + WINDOW_MARGIN_S) for a, b in windows), reverse=True)
     start = 0.0
-    while total - start > max_s:
-        free = [
-            c for c in cands
-            if start + min_s < c[0] <= start + max_s
-            and not any(a - WINDOW_MARGIN_S < c[0] < b + WINDOW_MARGIN_S for a, b in windows)
-        ]
-        if not free:
+    while total - start > max_s + 1e-9:
+        for first, last, i, source in reversed(cands):
+            if first > start + max_s + 1e-9 or last < start + min_s - 1e-9:
+                continue
+            limit = min(last, start + max_s)
+            delta = float(math.floor((limit - first) * fps + 1e-9) / fps)
+            for a, b in blocked:
+                if a < first + delta < b:
+                    delta = float(math.floor((a - first) * fps + 1e-9) / fps)
+            t = first + delta
+            if delta >= 0 and t > start and min_s - 1e-9 <= t - start <= max_s + 1e-9:
+                chosen.append((t, i, source + delta))
+                start = t
+                break
+        else:
             sys.exit(f"no free split point between {start + min_s:.1f}s and {start + max_s:.1f}s: "
-                     "every pause there is under a title or an overlay. Lower --min or raise --max.")
-        chosen.append(free[-1])
-        start = free[-1][0]
+                     "check pauses, titles and overlays. Lower --min or raise --max.")
     return chosen
 
 
@@ -94,11 +110,11 @@ def slice_ranges(ranges: list[dict], a: tuple[int, float] | None, b: tuple[int, 
     for i in range(first, last + 1):
         r = dict(ranges[i])
         if a and i == a[0]:
-            r["start"] = round(a[1], 3)
+            r["start"] = a[1]
         if b and i == b[0]:
             if b[1] <= float(ranges[i]["start"]) + 1e-6:
                 continue
-            r["end"] = round(b[1], 3)
+            r["end"] = b[1]
         out.append(r)
     return out
 
@@ -190,13 +206,15 @@ def main() -> None:
     ap.add_argument("--fps", type=parse_fps, default=None, help="Rate passed to render.py --fps, if any")
     ap.add_argument("--prefix", default="edl_part", help="Part EDL names: <prefix><n>.json (default edl_part)")
     args = ap.parse_args()
+    min_s = args.min if args.min is not None else args.max / 2
+    if not math.isfinite(args.max) or args.max <= 0 or not 0 <= min_s <= args.max:
+        ap.error("Expected finite durations with --max > 0 and 0 <= --min <= --max.")
 
     edl_path = args.edl.resolve()
     edl = json.loads(edl_path.read_text())
     edit_dir = edl_path.parent
     rate = resolve_output_rate(edl, edit_dir, args.fps)
     total = edl_duration(edl, rate)
-    min_s = args.min if args.min is not None else args.max / 2
 
     ass_text = resolve_edl_file(edl["ass"], edit_dir, "ass").read_text(encoding="utf-8") if edl.get("ass") else None
     srt_text = (resolve_edl_file(edl["subtitles"], edit_dir, "subtitles").read_text(encoding="utf-8")
@@ -205,27 +223,36 @@ def main() -> None:
     windows += [(float(o["start_in_output"]), float(o["start_in_output"]) + float(o["duration"]))
                 for o in edl.get("overlays") or []]
 
-    chosen = boundaries(candidates(edl, edit_dir, rate), total, windows, args.max, min_s)
+    chosen = boundaries(candidates(edl, edit_dir, rate), total, windows, args.max, min_s, rate)
     points: list[tuple[int, float] | None] = [None, *[(i, src) for _, i, src in chosen], None]
     starts = [0.0, *[t for t, _, _ in chosen], total]
 
-    for n, (a, b) in enumerate(zip(points, points[1:]), start=1):
-        part = {**edl, "ranges": slice_ranges(edl["ranges"], a, b)}
+    parts = [{**edl, "ranges": slice_ranges(edl["ranges"], a, b)} for a, b in zip(points, points[1:])]
+    for n, part in enumerate(parts, start=1):
+        duration = edl_duration(part, rate)
+        if duration > args.max + 1e-9 or (n < len(parts) and duration < min_s - 1e-9):
+            sys.exit(f"Part {n} falls outside the duration limits at {rate} fps. Adjust the limits.")
+        part["total_duration_s"] = round(duration, 2)
+
+    for n, (a, part) in enumerate(zip(points, parts), start=1):
         retime = Retimer(edl, part, a[0] if a else 0, rate)
         if ass_text is not None:
             name = f"{args.prefix}{n}.ass"
             (edit_dir / name).write_text(retime_ass(ass_text, retime), encoding="utf-8")
             part["ass"] = name
         if srt_text is not None:
-            name = f"{args.prefix}{n}.srt"
-            (edit_dir / name).write_text(retime_srt(srt_text, retime, starts[n - 1], starts[n]), encoding="utf-8")
-            part["subtitles"] = name
+            cues = retime_srt(srt_text, retime, starts[n - 1], starts[n])
+            if cues.strip():
+                name = f"{args.prefix}{n}.srt"
+                (edit_dir / name).write_text(cues, encoding="utf-8")
+                part["subtitles"] = name
+            else:
+                part.pop("subtitles", None)
         part["overlays"] = [
             {**o, "start_in_output": round(start, 3)}
             for o in edl.get("overlays") or []
             if (start := retime(float(o["start_in_output"]))) is not None
         ]
-        part["total_duration_s"] = round(edl_duration(part, rate), 2)
         out = edit_dir / f"{args.prefix}{n}.json"
         out.write_text(json.dumps(part, ensure_ascii=False, indent=2))
         quote = (part["ranges"][0].get("quote") or "")[:50]

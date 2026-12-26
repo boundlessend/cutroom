@@ -35,7 +35,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from transcribe import transcript_path
+from transcribe import read_transcript, transcript_path
 
 
 # -------- Frame extraction ---------------------------------------------------
@@ -55,16 +55,20 @@ def extract_frames(video: Path, start: float, end: float, n: int, dest_dir: Path
     paths: list[Path] = []
     for i, t in enumerate(times):
         out = dest_dir / f"f_{i:03d}.jpg"
+        # Several samples can fall between the last frame and EOF in a short selection.
+        near_end = t > 0 and end - t < 1.0
+        seek = max(0.0, t - 1.0) if near_end else t
         cmd = [
             "ffmpeg", "-y",
-            "-ss", f"{t:.3f}",
+            "-ss", f"{seek:.6f}",
+            *(["-t", f"{t - seek + 0.000001:.6f}"] if near_end else []),
             "-i", str(video),
             "-frames:v", "1",
             "-q:v", "4",
-            "-vf", "scale=320:-2",
+            "-vf", "scale=320:-2,reverse" if near_end else "scale=320:-2",
             str(out),
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         paths.append(out)
     return paths
 
@@ -89,7 +93,7 @@ def compute_envelope(video: Path, start: float, end: float, audio_track: int, sa
             "-map", f"0:a:{audio_track}", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
             str(wav),
         ]
-        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
         if r.returncode != 0 or not wav.exists() or wav.stat().st_size == 0:
             return np.zeros(samples)
 
@@ -100,16 +104,13 @@ def compute_envelope(video: Path, start: float, end: float, audio_track: int, sa
         if pcm.size == 0:
             return np.zeros(samples)
 
-        # Windowed RMS → envelope of length `samples`
-        n = pcm.size
-        window = max(1, n // samples)
-        usable = (n // window) * window
-        reshaped = pcm[:usable].reshape(-1, window)
-        env = np.sqrt(np.mean(reshaped ** 2, axis=1))
-        if env.size < samples:
-            env = np.pad(env, (0, samples - env.size))
-        elif env.size > samples:
-            env = env[:samples]
+        # Cover the full interval even when there are fewer samples than pixels.
+        edges = np.linspace(0, pcm.size, samples + 1, dtype=np.int64)
+        if pcm.size < samples:
+            env = np.abs(pcm[edges[:-1]])
+        else:
+            power = np.add.reduceat(pcm ** 2, edges[:-1], dtype=np.float64)
+            env = np.sqrt(power / np.diff(edges))
         # Normalize to [0, 1]
         if env.max() > 0:
             env = env / env.max()
@@ -121,10 +122,10 @@ def compute_envelope(video: Path, start: float, end: float, audio_track: int, sa
 # -------- Transcript word overlays ------------------------------------------
 
 
-def words_in_range(transcript_path: Path, start: float, end: float) -> list[dict]:
+def words_in_range(transcript_path: Path, start: float, end: float, video: Path, audio_track: int) -> list[dict]:
     if not transcript_path.exists():
         return []
-    data = json.loads(transcript_path.read_text())
+    data = read_transcript(transcript_path, video, audio_track)
     out: list[dict] = []
     for w in data.get("words", []):
         t = w.get("type", "word")
@@ -271,7 +272,7 @@ def render_timeline(
         draw.rectangle((strip_x0, wave_y, strip_x1, wave_y + wave_h), fill=(28, 28, 34))
 
         # Silence shading (under the waveform)
-        words = words_in_range(transcript, start, end) if transcript else []
+        words = words_in_range(transcript, start, end, video, audio_track) if transcript else []
         silences = find_silences(words, start, end, threshold=0.4) if words else []
         for a, b in silences:
             xa = time_to_x(a)
@@ -379,11 +380,12 @@ def render_edl_sheet(edl_path: Path, out_path: Path, cell_h: int = 160, max_widt
             cells.append(cell)
 
     gap = 6
-    cols = max(1, (max_width + gap) // (cells[0].width + gap))
+    stride = max(cell.width for cell in cells) + gap
+    cols = max(1, (max_width + gap) // stride)
     rows = (len(cells) + cols - 1) // cols
-    sheet = Image.new("RGB", (cols * (cells[0].width + gap) - gap, rows * (cell_h + gap) - gap), BG)
+    sheet = Image.new("RGB", (cols * stride - gap, rows * (cell_h + gap) - gap), BG)
     for n, cell in enumerate(cells):
-        sheet.paste(cell, ((n % cols) * (cells[0].width + gap), (n // cols) * (cell_h + gap)))
+        sheet.paste(cell, ((n % cols) * stride, (n // cols) * (cell_h + gap)))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_path, "PNG", optimize=True)
     print(f"saved: {out_path}  ({len(cells)} ranges, {out_path.stat().st_size // 1024} KB)")
